@@ -135,3 +135,8 @@ def test_cloudflare_reads_its_window_to_the_end() -> None:
 def test_netskope_reads_its_window_to_the_end() -> None:
     _, paging, _ = _load().audit()
     assert "netskope" in paging
+
+
+def test_prisma_cloud_reads_its_window_to_the_end() -> None:
+    _, paging, _ = _load().audit()
+    assert "prisma_cloud" in paging

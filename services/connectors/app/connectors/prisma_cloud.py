@@ -190,35 +190,75 @@ class PrismaCloudConnector(BaseConnector):
             "limit": 200,
         }
 
+        # The endpoint pages by token: ``limit`` caps one response, and
+        # the remaining alerts are only reachable by sending the
+        # response's ``nextPageToken`` back as ``pageToken``. Reading one
+        # page drops every alert past the cap, and poll windows abut, so
+        # those alerts are never requested again.
+        max_pages = 25
+        items: list[dict[str, Any]] = []
+        page_token: str | None = None
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    f"{self._api_url}/alert/v1/alert",
-                    headers=self._headers(),
-                    json=body,
-                )
-                if resp.status_code != 200:
-                    logger.warning(
-                        "prisma_cloud.fetch_failed",
-                        status=resp.status_code,
-                        body=resp.text[:300],
+                for page in range(max_pages):
+                    page_body = dict(body)
+                    if page_token:
+                        page_body["pageToken"] = page_token
+                    resp = await client.post(
+                        f"{self._api_url}/alert/v1/alert",
+                        headers=self._headers(),
+                        json=page_body,
                     )
-                    return []
-                payload = resp.json() or {}
-        except Exception as exc:
-            logger.warning("prisma_cloud.fetch_exception", error=str(exc))
-            return []
+                    if resp.status_code != 200:
+                        if items:
+                            # A partial read is kept, never discarded: a
+                            # transient failure on a later page must not
+                            # throw away the pages already read.
+                            logger.warning(
+                                "prisma_cloud.fetch_partial",
+                                status=resp.status_code,
+                                page=page,
+                                kept=len(items),
+                            )
+                            break
+                        logger.warning(
+                            "prisma_cloud.fetch_failed",
+                            status=resp.status_code,
+                            body=resp.text[:300],
+                        )
+                        return []
+                    payload = resp.json() or {}
 
-        # The /alert/v1/alert endpoint returns either a bare list or
-        # ``{"items": [...]}`` depending on tenant region. Handle both
-        # so a region rollover doesn't break the connector silently.
-        items: list[dict[str, Any]]
-        if isinstance(payload, list):
-            items = payload
-        elif isinstance(payload, dict):
-            items = payload.get("items") or payload.get("alerts") or []
-        else:
-            items = []
+                    # The /alert/v1/alert endpoint returns either a bare
+                    # list or ``{"items": [...]}`` depending on tenant
+                    # region. Handle both so a region rollover doesn't
+                    # break the connector silently.
+                    if isinstance(payload, list):
+                        items.extend(payload)
+                        page_token = None
+                    elif isinstance(payload, dict):
+                        items.extend(payload.get("items") or payload.get("alerts") or [])
+                        page_token = payload.get("nextPageToken")
+                    else:
+                        page_token = None
+                    if not page_token:
+                        break
+                else:
+                    logger.warning(
+                        "prisma_cloud.fetch_page_cap",
+                        max_pages=max_pages,
+                        kept=len(items),
+                    )
+        except Exception as exc:
+            if items:
+                logger.warning(
+                    "prisma_cloud.fetch_partial",
+                    error=str(exc),
+                    kept=len(items),
+                )
+            else:
+                logger.warning("prisma_cloud.fetch_exception", error=str(exc))
+                return []
 
         return [self.normalize(i) for i in items]
 
